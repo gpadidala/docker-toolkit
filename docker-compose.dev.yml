@@ -1,0 +1,81 @@
+version: "3.9"
+
+# ─── Development Docker Compose (hot reload) ───────────────────────────────────
+# Usage: docker compose -f docker-compose.dev.yml up --build
+
+services:
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      target: deps
+    container_name: docker-toolkit-frontend-dev
+    command: pnpm --filter @docker-toolkit/frontend dev --host 0.0.0.0
+    volumes:
+      - ./frontend/src:/app/frontend/src:delegated
+      - ./packages/types/src:/app/packages/types/src:delegated
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=development
+      - VITE_API_URL=http://localhost:8080
+    depends_on:
+      - backend
+    networks:
+      - toolkit-dev-net
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      target: deps
+    container_name: docker-toolkit-backend-dev
+    command: pnpm --filter @docker-toolkit/backend dev
+    volumes:
+      - ./backend/src:/app/backend/src:delegated
+      - ./packages/types/src:/app/packages/types/src:delegated
+      - /var/run/docker.sock:/var/run/docker.sock
+    ports:
+      - "8080:8080"
+    env_file: .env
+    environment:
+      - NODE_ENV=development
+      - REDIS_URL=redis://redis:6379/0
+      - CORS_ORIGINS=http://localhost:3000,http://localhost:5173
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - toolkit-dev-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: docker-toolkit-redis-dev
+    ports:
+      - "6379:6379"
+    networks:
+      - toolkit-dev-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: docker-toolkit-ollama-dev
+    profiles:
+      - local-slm
+    volumes:
+      - ollama-models-dev:/root/.ollama
+    ports:
+      - "11434:11434"
+    networks:
+      - toolkit-dev-net
+
+volumes:
+  ollama-models-dev:
+
+networks:
+  toolkit-dev-net:
+    driver: bridge

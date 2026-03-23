@@ -1,0 +1,133 @@
+version: "3.9"
+
+# ─── Production Docker Compose ─────────────────────────────────────────────────
+# Usage:
+#   Cloud LLM only:  docker compose up -d
+#   With local SLM:  docker compose --profile local-slm up -d
+
+services:
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      target: production
+    container_name: docker-toolkit-frontend
+    restart: unless-stopped
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - toolkit-net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    labels:
+      - "com.docker-toolkit.service=frontend"
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      target: production
+    container_name: docker-toolkit-backend
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      - NODE_ENV=production
+      - REDIS_URL=redis://redis:6379/0
+      - CORS_ORIGINS=http://localhost:80,http://frontend:3000
+    group_add:
+      - "0"  # root group — grants access to docker.sock (srw-rw---- root root)
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - backend-uploads:/tmp/docker-toolkit-uploads
+      - backend-cache:/tmp/docker-toolkit-cache
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - toolkit-net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    labels:
+      - "com.docker-toolkit.service=backend"
+
+  redis:
+    image: redis:7-alpine
+    container_name: docker-toolkit-redis
+    restart: unless-stopped
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis-data:/data
+    networks:
+      - toolkit-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: docker-toolkit-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      frontend:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    networks:
+      - toolkit-net
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:80/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # ─── Optional: Local SLM (Ollama) ─────────────────────────────────────────
+  # Start with: docker compose --profile local-slm up -d
+  ollama:
+    image: ollama/ollama:latest
+    container_name: docker-toolkit-ollama
+    profiles:
+      - local-slm
+    restart: unless-stopped
+    volumes:
+      - ollama-models:/root/.ollama
+    ports:
+      - "11434:11434"
+    networks:
+      - toolkit-net
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/11434' && echo ok || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 60s
+
+volumes:
+  redis-data:
+    driver: local
+  backend-uploads:
+    driver: local
+  backend-cache:
+    driver: local
+  ollama-models:
+    driver: local
+
+networks:
+  toolkit-net:
+    driver: bridge
+    name: docker-toolkit-net
