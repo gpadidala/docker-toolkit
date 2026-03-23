@@ -136,6 +136,39 @@ function detectPrebuiltApp(input: string): { match: boolean; imageName: string; 
   return null;
 }
 
+// Detect GitHub release download URL in user input
+interface GitHubReleaseUrl {
+  url: string;
+  version: string;         // e.g. "1.14.1"
+  filename: string;        // e.g. "alloy-linux-amd64.zip"
+  isZip: boolean;
+  isTar: boolean;
+  binaryName: string;      // extracted binary name e.g. "alloy-linux-amd64"
+}
+
+function detectGitHubReleaseUrl(input: string): GitHubReleaseUrl | null {
+  const urlMatch = input.match(/https?:\/\/github\.com\/[^\s"']+\/releases\/download\/[^\s"']+/i);
+  if (!urlMatch) return null;
+
+  const url = urlMatch[0];
+  const parts = url.split('/');
+  const filename = parts[parts.length - 1];
+  const versionMatch = url.match(/\/download\/v?(\d+\.\d+(?:\.\d+)?)\//);
+  const version = versionMatch ? versionMatch[1] : 'latest';
+
+  // Extract the binary name from the archive filename
+  let binaryName = filename.replace(/\.(zip|tar\.gz|tgz|tar\.bz2)$/, '');
+
+  return {
+    url,
+    version,
+    filename,
+    isZip: filename.endsWith('.zip'),
+    isTar: filename.endsWith('.tar.gz') || filename.endsWith('.tgz') || filename.endsWith('.tar.bz2'),
+    binaryName,
+  };
+}
+
 // Base OS keywords — if user specifies one of these, treat as "install on custom OS" scenario
 const BASE_OS_KEYWORDS: Record<string, string> = {
   ubuntu:   'ubuntu:22.04',
@@ -216,12 +249,34 @@ User wants to containerize their own code.
   HEALTHCHECK --interval=30s --timeout=5s CMD curl -f http://localhost:8000/health || exit 1
   CMD ["python", "main.py"]
 
-### USE CASE C — Install a known binary/application onto a custom base OS (ubuntu, debian, alpine, etc.)
-User specifies BOTH an app AND a base OS (e.g. "install Alloy on Ubuntu", "nginx on Alpine").
-Rule: Install the app onto the requested OS using the official installation method for that OS.
-MUST create the requested user, MUST set correct ownership, MUST use system user (--system).
+### USE CASE C — Install a binary/app onto a custom base OS (ubuntu, debian, alpine, etc.)
+User specifies a base OS AND an app to install. Base must be used as-is — NEVER replace with a pre-built app image.
+MUST create the named user, MUST chown directories to that user.
 
-Example — Grafana Alloy on Ubuntu with user=app, port=1234:
+Pattern C1 — Download binary from GitHub releases (wget + unzip):
+  FROM ubuntu:22.04
+  ENV DEBIAN_FRONTEND=noninteractive
+  RUN apt-get update \\
+      && apt-get install -y --no-install-recommends ca-certificates wget unzip \\
+      && rm -rf /var/lib/apt/lists/*
+  RUN wget -q "https://github.com/grafana/alloy/releases/download/v1.14.1/alloy-linux-amd64.zip" \\
+         -O /tmp/alloy.zip \\
+      && unzip /tmp/alloy.zip -d /tmp/ \\
+      && mv /tmp/alloy-linux-amd64 /usr/local/bin/alloy \\
+      && chmod +x /usr/local/bin/alloy \\
+      && rm -f /tmp/alloy.zip
+  RUN groupadd --system --gid 10001 app \\
+      && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin app
+  RUN mkdir -p /etc/alloy /var/lib/alloy && chown -R app:app /etc/alloy /var/lib/alloy
+  WORKDIR /etc/alloy
+  USER app
+  EXPOSE 1234
+  HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \\
+      CMD wget -q --tries=1 --spider http://localhost:1234/-/ready || exit 1
+  ENTRYPOINT ["/usr/local/bin/alloy"]
+  CMD ["run", "/etc/alloy/config.alloy", "--server.http.listen-addr=0.0.0.0:1234", "--storage.path=/var/lib/alloy"]
+
+Pattern C2 — Install via APT package repo:
   FROM ubuntu:22.04
   ENV DEBIAN_FRONTEND=noninteractive
   RUN apt-get update \\
@@ -230,16 +285,6 @@ Example — Grafana Alloy on Ubuntu with user=app, port=1234:
       && echo "deb [signed-by=/etc/apt/keyrings/grafana.gpg] https://apt.grafana.com stable main" > /etc/apt/sources.list.d/grafana.list \\
       && apt-get update && apt-get install -y --no-install-recommends alloy \\
       && rm -rf /var/lib/apt/lists/*
-  RUN groupadd --system --gid 10001 app \\
-      && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin app
-  RUN mkdir -p /etc/alloy /var/lib/alloy && chown -R app:app /etc/alloy /var/lib/alloy
-  WORKDIR /etc/alloy
-  USER app
-  EXPOSE 1234
-  HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \\
-      CMD curl -f http://localhost:1234/-/ready || exit 1
-  ENTRYPOINT ["/usr/bin/alloy"]
-  CMD ["run", "/etc/alloy/config.alloy", "--server.http.listen-addr=0.0.0.0:1234", "--storage.path=/var/lib/alloy"]
 
 ## NON-ROOT USER RULES (apply to all use cases):
 - ALWAYS use: groupadd --system --gid 10001 <name> && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin <name>
@@ -298,10 +343,15 @@ export class AIEngineService {
     const generationId = uuidv4();
     const start = Date.now();
 
-    // DockerHub lookup for pre-built app images
+    // Detect GitHub release URL and base OS before anything else
+    const githubRelease = detectGitHubReleaseUrl(input);
+    const baseOsOverride = context?.baseImageOverride?.full ?? detectBaseOsOverride(input);
+    const isCustomBaseOs = !!baseOsOverride;
+
+    // DockerHub lookup — skip if user specified a custom base OS (would confuse the model)
     let hubResult: HubTagResult | null = null;
     const prebuilt = detectPrebuiltApp(input);
-    if (prebuilt) {
+    if (prebuilt && !isCustomBaseOs) {
       logger.info('Detected pre-built app image request', { app: prebuilt.imageName, version: prebuilt.version });
       try {
         hubResult = await lookupDockerHub(prebuilt.imageName, prebuilt.version);
@@ -316,19 +366,30 @@ export class AIEngineService {
       }
     }
 
-    // Detect if user explicitly wants a custom base OS
-    const baseOsOverride = context?.baseImageOverride?.full ?? detectBaseOsOverride(input);
-    const isCustomBaseOs = !!baseOsOverride;
-
-    const systemPrompt = buildSystemPrompt(hubResult, baseOsOverride);
+    // When on custom OS, never pass hubResult — it confuses small models into using the pre-built image
+    const systemPrompt = buildSystemPrompt(isCustomBaseOs ? null : hubResult, baseOsOverride);
 
     let useCaseHint: string;
-    if (prebuilt && isCustomBaseOs) {
-      useCaseHint = `Use Case C: INSTALL ${prebuilt.imageName} onto ${baseOsOverride}. Install via the official package repo for that OS. Do NOT use FROM grafana/alloy or any pre-built image — base must be ${baseOsOverride}.`;
+    if (githubRelease && isCustomBaseOs) {
+      // Most explicit case: user gave a GitHub URL + base OS
+      useCaseHint = `Use Case C — Pattern C1 (wget binary download):
+BASE IMAGE: ${baseOsOverride}
+DOWNLOAD URL: ${githubRelease.url}
+ARCHIVE: ${githubRelease.filename} (${githubRelease.isZip ? 'zip' : 'tar'})
+BINARY NAME after extraction: ${githubRelease.binaryName}
+BINARY DESTINATION: /usr/local/bin/${githubRelease.binaryName.split('-')[0]}
+DO NOT use any pre-built image. DO NOT use FROM grafana/alloy or similar. Base must be ${baseOsOverride}.
+Use wget to download the archive, extract it, move binary to /usr/local/bin/, chmod +x it, clean up temp files.`;
+    } else if (githubRelease && !isCustomBaseOs) {
+      useCaseHint = `Use Case C — wget binary download on ubuntu:22.04:
+DOWNLOAD URL: ${githubRelease.url}
+BINARY NAME: ${githubRelease.binaryName}`;
+    } else if (prebuilt && isCustomBaseOs) {
+      useCaseHint = `Use Case C — Pattern C2 (APT install): Install ${prebuilt.imageName} onto ${baseOsOverride} using the official APT package repo. DO NOT use FROM ${PREBUILT_APP_IMAGES[prebuilt.imageName]} — base must be ${baseOsOverride}.`;
     } else if (prebuilt && !isCustomBaseOs) {
       useCaseHint = `Use Case A: PRE-BUILT APP IMAGE. Use FROM ${hubResult?.image ?? PREBUILT_APP_IMAGES[prebuilt.imageName]}:${hubResult?.resolvedTag ?? prebuilt.version} — do NOT reinstall the app inside the image.`;
     } else if (isCustomBaseOs) {
-      useCaseHint = `Use Case C: Custom installation on ${baseOsOverride}. Install the requested software on this base OS.`;
+      useCaseHint = `Use Case C: Custom installation on ${baseOsOverride}. Install the requested software on this base OS using wget or apt.`;
     } else {
       useCaseHint = 'Use Case B: Package custom application code onto a minimal runtime image.';
     }
@@ -391,10 +452,13 @@ Generate the Dockerfile JSON now.`;
     }
 
     const baseOsStream = context?.baseImageOverride?.full ?? detectBaseOsOverride(input);
-    const systemPrompt = buildSystemPrompt(hubResult, baseOsStream);
+    const githubReleaseStream = detectGitHubReleaseUrl(input);
+    const systemPrompt = buildSystemPrompt(baseOsStream ? null : hubResult, baseOsStream);
     let useCaseHintStream: string;
-    if (prebuilt && baseOsStream) {
-      useCaseHintStream = `Use Case C: INSTALL ${prebuilt.imageName} onto ${baseOsStream}. Install via the official package repo. Base must be ${baseOsStream}.`;
+    if (githubReleaseStream && baseOsStream) {
+      useCaseHintStream = `Use Case C — Pattern C1 (wget): BASE=${baseOsStream}, DOWNLOAD=${githubReleaseStream.url}, BINARY=${githubReleaseStream.binaryName}. DO NOT use pre-built image.`;
+    } else if (prebuilt && baseOsStream) {
+      useCaseHintStream = `Use Case C — Pattern C2 (APT): Install ${prebuilt.imageName} on ${baseOsStream}. DO NOT use FROM ${PREBUILT_APP_IMAGES[prebuilt.imageName]}.`;
     } else if (prebuilt) {
       useCaseHintStream = `Use Case A: PRE-BUILT APP IMAGE. Use FROM ${hubResult?.image ?? PREBUILT_APP_IMAGES[prebuilt.imageName]}:${hubResult?.resolvedTag ?? prebuilt.version} only.`;
     } else if (baseOsStream) {
